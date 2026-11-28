@@ -36,10 +36,17 @@ uv selects Python 3.15 or newer and creates a cached dependency environment auto
 In terminal 1:
 
 ```sh
+# Managed persistent Chrome profile:
 uv run --locked google-photos-cli.py connect
+
+# Or use an already signed-in Chrome window (starts broker, copies bootstrap.js, waits for connection):
+uv run --locked google-photos-cli.py connect --existing
+
+# Or attach directly to a local Chrome launched with --remote-debugging-port=9222:
+uv run --locked google-photos-cli.py connect --cdp-url http://127.0.0.1:9222
 ```
 
-Sign in to the intended Google account in the opened Chrome window. Allow the connection to the local device if Chrome asks. Keep that terminal and tab open. By default the profile is `DATA_DIR/chrome-profile`, so distinct data directories isolate accounts. The managed connection reattaches the worker after normal page navigation or refresh. This uses a separate persistent Chrome profile; it does not read your normal Chrome profile or export Google cookies to Python.
+Sign in to the intended Google account in the opened Chrome window (or use your existing signed-in `photos.google.com` tab with `--existing` / `--cdp-url`). Allow the connection to the local device if Chrome asks. Keep that terminal and tab open. By default the managed profile is `DATA_DIR/chrome-profile`, so distinct data directories isolate accounts. Both `connect` and `connect --cdp-url` reattach the worker after normal page navigation or refresh. This does not read your normal Chrome profile or export Google cookies to Python.
 
 **Before optimizing images or videos, set Google Photos → Settings → Backup quality to Original quality.** This preserves the small files already compressed by this tool. Storage saver can asynchronously rewrite an uploaded HEVC file into a larger, different file even after an initial byte-identical verification. The client refuses to trash an image or video source unless Google reports Original quality for its replacement. Changing the setting affects your web upload preference; the CLI does not change it automatically.
 
