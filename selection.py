@@ -9,6 +9,11 @@ def attrs(row):
     return next((x for x in reversed(row) if isinstance(x, dict)), {})
 
 
+def is_video(row):
+    attributes = attrs(row)
+    return "76647426" in attributes and "146008172" not in attributes
+
+
 def positive_int(value):
     n = int(value)
     if n < 1:
@@ -66,15 +71,15 @@ class Selection:
         )
 
     def matches(self, row, ext):
+        video = is_video(row)
+        if self.media == "images" and video or self.media == "videos" and not video:
+            return False
         e = ext[0] if ext and ext[0] else []
         if len(e) < 6:
             raise ValueError(
                 "Missing catalog metadata; run catalog before selecting media"
             )
         a = attrs(row)
-        video = "76647426" in a and "146008172" not in a
-        if self.media == "images" and video or self.media == "videos" and not video:
-            return False
         if self.years or self.from_date or self.to_date:
             if not isinstance(e[3], (float, int)):
                 return False

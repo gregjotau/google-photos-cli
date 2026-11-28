@@ -123,11 +123,20 @@ def parser():
         "migrate", help="Download, encode, upload, verify, copy albums, trash originals"
     )
     encoding_options(mig)
-    vid = sub.add_parser("videos", help="Optimize account videos as HEVC/AAC MP4")
-    vid.add_argument(
+    vid = sub.add_parser("videos", help="Optimize account videos as HEVC or compact AV1 MP4")
+    video_mode = vid.add_mutually_exclusive_group()
+    video_mode.add_argument(
+        "--compact-av1", action="store_true",
+        help="Encode compact video as AV1/AAC, fitting within 960×540 or 540×960",
+    )
+    video_mode.add_argument(
         "--repair",
         action="store_true",
         help="Re-upload previously rewritten video replacements after selecting Original quality",
+    )
+    vid.add_argument(
+        "--batch-size", type=int, choices=range(1, 5), default=1, metavar="1..4",
+        help="Number of videos to process together before verification and removal",
     )
     combined = sub.add_parser(
         "run",
@@ -311,6 +320,8 @@ def catalog(root, api, inventory, destination="catalog-api.json"):
     if cat["account"] != inventory["account"]:
         raise RuntimeError("Catalog account mismatch")
     keys = [r[0] for r in inventory["items"] if r[0] not in cat["items"]]
+    if not keys and not path.exists():
+        save(path, cat)
     import time
 
     checkpoint = time.monotonic()
@@ -581,6 +592,8 @@ def main():
             if selection.media not in ("all", wanted):
                 p.error(f"{args.command} only processes {wanted}")
             selection.media = wanted
+        if args.command == "videos" and args.repair and args.batch_size != 1:
+            p.error("videos --repair requires --batch-size 1")
     os.environ["GOOGLE_PHOTOS_DATA_DIR"] = str(root)
     # One modifying workflow per account directory, including combined runs.
     lock = None
@@ -611,8 +624,14 @@ def main():
         if not inv.get("complete"):
             raise SystemExit("Inventory incomplete; run scan again before proceeding")
         cat = json.loads(catpath.read_text()) if catpath.exists() else None
-        if not cat or any(r[0] not in cat["items"] for r in inv["items"]):
-            cat = catalog(root, API(), inv)
+        if selection.media == "videos":
+            from selection import is_video
+
+            catalog_inventory = {**inv, "items": [row for row in inv["items"] if is_video(row)]}
+        else:
+            catalog_inventory = inv
+        if not cat or any(r[0] not in cat["items"] for r in catalog_inventory["items"]):
+            cat = catalog(root, API(), catalog_inventory)
         if cat["account"] != inv["account"]:
             raise SystemExit("Catalog account mismatch")
         if args.command == "plan" or args.dry_run or not args.apply:
@@ -708,7 +727,12 @@ def main():
 
             worker = VideoRepair(selection=selection, after_batch=cleanup)
         else:
-            worker = Videos(selection=selection, after_batch=cleanup)
+            worker = Videos(
+                selection=selection,
+                after_batch=cleanup,
+                compact_av1=args.compact_av1,
+                batch_size=args.batch_size,
+            )
         errors, waiting = worker.run()
         if errors or waiting:
             raise SystemExit(2)

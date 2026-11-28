@@ -210,6 +210,20 @@ The limit is stable across resumes and includes matching assets already handled 
 | Source deletion | Permanent intent; requires `--confirm-permanent-delete`; `--delete-mode trash` keeps Google recovery |
 | Concurrency | Four image workers, three AOM threads per image, one video encoder using four x265 pool threads |
 
+`videos --compact-av1` opts into SVT-AV1 preset 8, CRF 42, and AAC at
+64 kbps. It fits videos within 960×540 or 540×960 at up to 30 fps without
+upscaling. FFmpeg must include `libsvtav1`. Try one item and verify Google
+Photos playback and the exported upload before expanding the selection.
+Keep the same encoding option when resuming an unfinished video.
+After a successful single-video test, `videos --batch-size 2` overlaps up
+to two downloads, encodes and uploads. Each batch must pass the same
+verification and removal checks before the next one starts. A larger
+batch uses more temporary Google storage and local disk space.
+
+```sh
+uv run --locked google-photos-cli.py videos --compact-av1 --delete-mode trash --limit 1 --apply
+```
+
 JPEG, PNG, WebP and other Pillow-supported single-frame images are handled; `pillow-heif` adds native HEIC/HEIF decoding through libheif. HEIF container transforms are handled by that decoder, then remaining EXIF orientation is normalized. RAW files, animations and unsupported image modes stop that item with its source retained. Multi-image HEIF is not automatically flattened.
 
 These are lossy, storage-oriented settings. Resolution is retained for still images. Already smaller video sources are kept when the candidate encode would be larger. AVIF can occasionally be larger than a small JPEG; still-image conversion prioritizes obtaining AVIF. Auxiliary depth/MPO data is retained in the local original backup, not encoded into the primary AVIF. Animated still formats are rejected rather than silently flattened. The image working pipeline is 8-bit RGB before 10-bit AVIF encoding; this does **not** preserve HDR/high-bit-depth originals. HDR, Dolby Vision, gain maps and specialized metadata are not guaranteed to survive transcoding. Keep originals if these matter.

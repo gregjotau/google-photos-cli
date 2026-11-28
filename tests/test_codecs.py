@@ -52,6 +52,29 @@ class Images(unittest.TestCase):
     "Native video tools unavailable",
 )
 class Video(unittest.TestCase):
+    def test_compact_av1_preserves_audio_and_fits_portrait_video(self):
+        encoders = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        if "libsvtav1" not in encoders:
+            self.skipTest("FFmpeg lacks libsvtav1")
+        with tempfile.TemporaryDirectory() as td:
+            source, output = (Path(td) / name for name in ("source.mp4", "compact.mp4"))
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi",
+                 "-i", "testsrc2=size=600x1000:rate=30:duration=1",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                 "-c:v", "mpeg4", "-c:a", "aac", str(source)],
+                check=True, capture_output=True,
+            )
+            result = encode(source, output, 1700000000000, threads=1, compact=True)
+            self.assertEqual((result["codec"], result["crf"]), ("av1", 42))
+            self.assertEqual(result["width"], 540)
+            self.assertLessEqual(result["height"], 960)
+            self.assertTrue(any(stream["codec_type"] == "audio"
+                                for stream in probe(output)["streams"]))
+
     def test_silent_and_audio_video_decode_and_remux_without_stream_changes(self):
         encoders = subprocess.run(
             ["ffmpeg", "-hide_banner", "-encoders"],

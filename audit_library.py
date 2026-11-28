@@ -19,11 +19,6 @@ def audit(root=ROOT, verbose=True, selection=None, verify_exports=False):
     spec.loader.exec_module(cli)
     api = API()
     inv = cli.scan(root, api, "audit-inventory.json")
-    # Refresh metadata, rather than relying on a previous audit's cache.
-    old = root / "audit-catalog.json"
-    if old.exists():
-        old.unlink()
-    cat = cli.catalog(root, api, inv, "audit-catalog.json")
 
     def load_journals(folder):
         records = []
@@ -44,6 +39,8 @@ def audit(root=ROOT, verbose=True, selection=None, verify_exports=False):
     if scoped:
         original_inv = json.loads((root / "inventory-api.json").read_text())
         original_cat = json.loads((root / "catalog-api.json").read_text())
+        if original_inv["account"] != inv["account"] or original_cat["account"] != inv["account"]:
+            raise RuntimeError("Audit account differs from original inventory or catalog")
         scope = {r[0] for r in selection.select(original_inv, original_cat)}
         states = [s for s in states if s["original_key"] in scope]
         vst = [s for s in vst if s["original_key"] in scope]
@@ -53,6 +50,11 @@ def audit(root=ROOT, verbose=True, selection=None, verify_exports=False):
                 target.add(s["replacement_key"])
     else:
         target = {r[0] for r in inv["items"]}
+    # The fresh full scan proves presence or absence. Fetch details only for
+    # selected sources and replacements, and never reuse a previous audit cache.
+    (root / "audit-catalog.json").unlink(missing_ok=True)
+    audit_inventory = {**inv, "items": [row for row in inv["items"] if row[0] in target]}
+    cat = cli.catalog(root, api, audit_inventory, "audit-catalog.json")
     avif = []
     live = []
     videos = []

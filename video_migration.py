@@ -1,4 +1,4 @@
-"""HEVC/AAC-in-MP4 storage optimization with verified playback readiness."""
+"""Video storage optimization with verified playback readiness."""
 
 import hashlib, json, time, threading
 from pathlib import Path
@@ -20,8 +20,13 @@ def sha(path):
 
 
 class Videos:
-    def __init__(self, selection=None, after_batch=None, stop_event=None):
+    def __init__(
+        self, selection=None, after_batch=None, stop_event=None,
+        compact_av1=False, batch_size=1,
+    ):
         self.selection = selection or Selection()
+        self.compact_av1 = compact_av1
+        self.batch_size = batch_size
         self.errors = []
         self.after_batch = after_batch
         self.stop_event = stop_event or threading.Event()
@@ -63,6 +68,9 @@ class Videos:
             )
         if s.get("stage") in ("trashed", "already_efficient"):
             return
+        compact = getattr(self, "compact_av1", False)
+        if s.get("output") and s.get("compact_av1", False) != compact:
+            raise RuntimeError("Resume the video with its original encoding profile")
         if s.get("replacement_key"):
             with self.lock:
                 self.waiting.append(s)
@@ -72,7 +80,8 @@ class Videos:
         e = self.cat["items"][key]
         er = e[0]
         source = f / ("original" + Path(er[2]).suffix.lower())
-        target = f / (Path(er[2]).stem + "-hevc.mp4")
+        suffix = "-av1-540p.mp4" if compact else "-hevc.mp4"
+        target = f / (Path(er[2]).stem + suffix)
         if s.get("stage") == "committing" and (
             not source.exists() or not target.exists()
         ):
@@ -90,6 +99,7 @@ class Videos:
                 inventory_row=row,
                 source=str(source),
                 output=str(target),
+                compact_av1=compact,
                 original_bytes=er[5],
                 filename=er[2],
             )
@@ -121,9 +131,11 @@ class Videos:
         if sha(source) != s["original_sha256"]:
             raise RuntimeError("Video original backup changed; upload refused")
         if not target.exists():
-            self.write(s, conversion=encode(source, target, er[3], codec="hevc"))
+            self.write(s, conversion=encode(source, target, er[3], compact=compact))
         elif not s.get("conversion"):
-            self.write(s, conversion=validate_encoded(source, target))
+            self.write(s, conversion=validate_encoded(
+                source, target, codec="av1" if compact else "hevc", compact=compact
+            ))
         if target.stat().st_size >= er[5]:
             self.write(
                 s,
@@ -202,9 +214,11 @@ class Videos:
             return False
         if quality != 2:
             raise RuntimeError(
-                "Video replacement uses Google Storage saver, which can rewrite HEVC after verification. Set web backup quality to Original quality before uploading. Source retained; see README recovery notes."
+                "Video replacement uses Google Storage saver, which can rewrite uploaded video. Set web backup quality to Original quality before uploading. Source retained; see README recovery notes."
             )
         e = ext[0]
+        if s.get("compact_av1") and e[2] != Path(s["output"]).name:
+            return False
         v = attrs(info[0]).get("76647426")
         if not v or not at(v, 0) or not at(v, 7):
             return False
@@ -315,14 +329,15 @@ class Videos:
 
         from workflow import run_batches
 
+        batch_size = getattr(self, "batch_size", 1)
         run_batches(
             rows,
             task=task,
             drain=self.drain,
             errors=self.errors,
             waiting=lambda: self.waiting,
-            workers=1,
-            batch_size=1,
+            workers=batch_size,
+            batch_size=batch_size,
             after_batch=self.after_batch,
             stop_event=self.stop_event,
             timeout=3600,
