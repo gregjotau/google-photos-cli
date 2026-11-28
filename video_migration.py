@@ -336,7 +336,7 @@ class Videos:
             drain=self.drain,
             errors=self.errors,
             waiting=lambda: self.waiting,
-            workers=batch_size,
+            workers=min(batch_size, 4),
             batch_size=batch_size,
             after_batch=self.after_batch,
             stop_event=self.stop_event,

@@ -103,13 +103,31 @@ def parser():
         "self-test", help="Run offline safety and filter tests without a Google account"
     )
     sub.add_parser("broker", help="Serve local API bridge; leave running")
-    sub.add_parser(
+    bs = sub.add_parser(
         "bootstrap", help="Write bootstrap.js for the existing Chrome session"
     )
+    bs.add_argument(
+        "--copy",
+        action="store_true",
+        help="Also copy bootstrap.js to the system clipboard",
+    )
     con = sub.add_parser(
-        "connect", help="Open a persistent Chrome profile and connect API bridge"
+        "connect",
+        help="Connect API bridge via a managed Chrome profile or an existing Chrome window",
     )
     con.add_argument("--profile", type=Path, help="Defaults to DATA_DIR/chrome-profile")
+    con_mode = con.add_mutually_exclusive_group()
+    con_mode.add_argument(
+        "--existing",
+        action="store_true",
+        help="Start broker, copy bootstrap.js to clipboard, and wait for an existing signed-in Photos tab",
+    )
+    con_mode.add_argument(
+        "--cdp-url",
+        nargs="?",
+        const="http://127.0.0.1:9222",
+        help="Attach directly to an existing local Chrome window with remote debugging enabled (default http://127.0.0.1:9222)",
+    )
     inventory_parser = sub.add_parser(
         "scan", help="Snapshot all library and archived media via paginated API"
     )
@@ -135,7 +153,7 @@ def parser():
         help="Re-upload previously rewritten video replacements after selecting Original quality",
     )
     vid.add_argument(
-        "--batch-size", type=int, choices=range(1, 5), default=1, metavar="1..4",
+        "--batch-size", type=int, choices=range(1, 11), default=1, metavar="1..10",
         help="Number of videos to process together before verification and removal",
     )
     combined = sub.add_parser(
@@ -421,6 +439,7 @@ def status(root):
     video_states = [
         json.loads(p.read_text()) for p in (root / "work-video").glob("*/state.json")
     ]
+    video_done = [s for s in video_states if s.get("stage") == "trashed"]
     return {
         "permanently_deleted_originals": sum(
             bool(s.get("original_deleted_permanently")) for s in states + video_states
@@ -436,9 +455,18 @@ def status(root):
         "file_bytes_saved": sum(
             s.get("original_bytes", 0) - s.get("avif_bytes", 0) for s in done
         ),
+        "video_original_bytes_replaced": sum(
+            s.get("original_bytes", 0) for s in video_done
+        ),
+        "video_encoded_bytes_uploaded": sum(
+            s.get("encoded_bytes", 0) for s in video_done
+        ),
+        "video_bytes_saved": sum(
+            s.get("original_bytes", 0) - s.get("encoded_bytes", 0) for s in video_done
+        ),
         "errors": [
             {k: s.get(k) for k in ("original_key", "filename", "error", "stage")}
-            for s in states
+            for s in states + video_states
             if s.get("error") and s.get("stage") != "trashed"
         ],
     }
@@ -476,9 +504,49 @@ def savings_report(root):
     return result
 
 
-async def connect(profile):
-    from playwright.async_api import async_playwright
+def validate_cdp_url(url):
+    from urllib.parse import urlparse
 
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ):
+        raise ValueError(
+            "CDP URL must use http(s) on loopback (127.0.0.1, localhost, or ::1)"
+        )
+    return url
+
+
+def copy_to_clipboard(text):
+    import shutil
+
+    candidates = (
+        [["pbcopy"]]
+        if sys.platform == "darwin"
+        else [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    )
+    for command in candidates:
+        if not shutil.which(command[0]):
+            continue
+        try:
+            subprocess.run(command, input=text, text=True, check=True)
+            return command[0]
+        except Exception:
+            continue
+    return None
+
+
+def write_bootstrap(root, key):
+    dest = root / "bootstrap.js"
+    code = (CODE / "api-bridge.js").read_text().replace("__BRIDGE_KEY__", key)
+    dest.write_text(code)
+    dest.chmod(0o600)
+    return dest, code
+
+
+async def ensure_broker():
     # Local-only server; no Google cookies/tokens are exported to Python.
     config = CODE / ".bridge.json"
     import urllib.request
@@ -515,12 +583,58 @@ async def connect(profile):
             raise RuntimeError(
                 "Local broker did not become ready. Check port 8765 and restart the connection."
             )
-    c = json.loads(config.read_text())
+    return json.loads(config.read_text()), broker
+
+
+def stop_broker(broker):
+    if broker:
+        broker.terminate()
+        try:
+            broker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            broker.kill()
+            broker.wait()
+
+
+async def attach_loop(page, script):
+    script = script.replace(
+        "(async()=>{", "window.avifBridgeWorker = (async()=>{", 1
+    )
+    while not page.is_closed():
+        try:
+            ready = await page.evaluate(
+                "location.hostname === 'photos.google.com' && !!window.WIZ_global_data?.SNlM0e && !window.avifBridgeV3"
+            )
+            if ready:
+                await page.evaluate("() => { " + script + "; return true; }")
+                print(
+                    "Bridge attached. Run plan/run/audit in another terminal; account-bound tasks stay scoped after navigation.",
+                    flush=True,
+                )
+        except Exception as error:
+            if page.is_closed():
+                break
+            # Navigation briefly destroys the page context. Reattach only
+            # after the normal signed-in page becomes ready again.
+            print(
+                f"Waiting for the Photos tab: {type(error).__name__}",
+                flush=True,
+            )
+        await asyncio.sleep(2)
+
+
+async def connect(profile):
+    from playwright.async_api import async_playwright
+
+    c, broker = await ensure_broker()
     script = (CODE / "api-bridge.js").read_text().replace("__BRIDGE_KEY__", c["key"])
     try:
         async with async_playwright() as pw:
             context = await pw.chromium.launch_persistent_context(
-                str(profile.resolve()), channel="chrome", headless=False
+                str(profile.resolve()),
+                channel="chrome",
+                headless=False,
+                ignore_default_args=["--enable-automation"],
             )
             try:
                 page = await context.new_page()
@@ -529,42 +643,79 @@ async def connect(profile):
                     "Sign in to the intended Google account. Allow the local-device connection when Chrome asks. Keep this terminal and tab open.",
                     flush=True,
                 )
-                script = script.replace(
-                    "(async()=>{", "window.avifBridgeWorker = (async()=>{", 1
-                )
-                while not page.is_closed():
-                    try:
-                        ready = await page.evaluate(
-                            "location.hostname === 'photos.google.com' && !!window.WIZ_global_data?.SNlM0e && !window.avifBridgeV3"
-                        )
-                        if ready:
-                            await page.evaluate(
-                                "() => { " + script + "; return true; }"
-                            )
-                            print(
-                                "Bridge attached. Run plan/run/audit in another terminal; account-bound tasks stay scoped after navigation.",
-                                flush=True,
-                            )
-                    except Exception as error:
-                        if page.is_closed():
-                            break
-                        # Navigation briefly destroys the page context. Reattach only
-                        # after the normal signed-in page becomes ready again.
-                        print(
-                            f"Waiting for the Photos tab: {type(error).__name__}",
-                            flush=True,
-                        )
-                    await asyncio.sleep(2)
+                await attach_loop(page, script)
             finally:
                 await context.close()
     finally:
-        if broker:
-            broker.terminate()
+        stop_broker(broker)
+
+
+async def connect_cdp(cdp_url):
+    from playwright.async_api import async_playwright
+
+    cdp_url = validate_cdp_url(cdp_url)
+    c, broker = await ensure_broker()
+    script = (CODE / "api-bridge.js").read_text().replace("__BRIDGE_KEY__", c["key"])
+    try:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.connect_over_cdp(cdp_url)
             try:
-                broker.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                broker.kill()
-                broker.wait()
+                pages = [p for ctx in browser.contexts for p in ctx.pages]
+                page = next(
+                    (p for p in pages if "photos.google.com" in (p.url or "")), None
+                )
+                if page is None:
+                    context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                    page = await context.new_page()
+                    await page.goto("https://photos.google.com/")
+                print(
+                    f"Connected to existing Chrome over {cdp_url}. Keep this terminal and the Photos tab open.",
+                    flush=True,
+                )
+                await attach_loop(page, script)
+            finally:
+                await browser.close()
+    finally:
+        stop_broker(broker)
+
+
+async def connect_existing(root):
+    from photos_api import API
+
+    c, broker = await ensure_broker()
+    dest, code = write_bootstrap(root, c["key"])
+    tool = copy_to_clipboard(code)
+    print(f"Bootstrap saved to {dest}.", flush=True)
+    if tool:
+        print(
+            f"Copied to clipboard ({tool}). In your signed-in photos.google.com tab, open DevTools Console, paste, and press Enter.",
+            flush=True,
+        )
+    else:
+        print(
+            f"Paste the contents of {dest} once into your signed-in photos.google.com DevTools Console.",
+            flush=True,
+        )
+    print("Waiting for the signed-in Photos tab to connect...", flush=True)
+    api = API()
+    try:
+        while True:
+            try:
+                info = await asyncio.to_thread(api.call, {"op": "hello"}, 5)
+                print(
+                    f"Connected as {info['account']} (authuser={info.get('authuser', 0)}). "
+                    "Keep this terminal and the Photos tab open; run plan/run/videos/audit in another terminal.",
+                    flush=True,
+                )
+                break
+            except Exception:
+                await asyncio.sleep(1)
+        while True:
+            await asyncio.sleep(60)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        stop_broker(broker)
 
 
 def main():
@@ -659,16 +810,23 @@ def main():
         )
     elif args.command == "bootstrap":
         cfg = json.loads((CODE / ".bridge.json").read_text())
-        dest = root / "bootstrap.js"
-        dest.write_text(
-            (CODE / "api-bridge.js").read_text().replace("__BRIDGE_KEY__", cfg["key"])
-        )
-        dest.chmod(0o600)
+        dest, code = write_bootstrap(root, cfg["key"])
+        copied = copy_to_clipboard(code) if args.copy else None
+        extra = f" Also copied to clipboard ({copied})." if copied else ""
         print(
-            f"Bootstrap saved to {dest}. Run its contents once in the signed-in Photos DevTools console."
+            f"Bootstrap saved to {dest}.{extra} Run its contents once in the signed-in Photos DevTools console."
         )
     elif args.command == "connect":
-        asyncio.run(connect(args.profile or root / "chrome-profile"))
+        if args.existing:
+            asyncio.run(connect_existing(root))
+        elif args.cdp_url:
+            try:
+                validate_cdp_url(args.cdp_url)
+            except ValueError as e:
+                p.error(str(e))
+            asyncio.run(connect_cdp(args.cdp_url))
+        else:
+            asyncio.run(connect(args.profile or root / "chrome-profile"))
     elif args.command == "doctor":
         from diagnostics import doctor
 
