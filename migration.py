@@ -4,7 +4,7 @@ import concurrent.futures, hashlib, json, time, threading
 from pathlib import Path
 from photos_api import API, ROOT, at, upload, sha1_b64, originals, original_files
 from converter import convert, digest, atomic_json, atomic_bytes
-from selection import Selection
+from selection import Selection, attrs, is_video
 
 WORK = ROOT / "work-api"
 
@@ -20,14 +20,6 @@ def sha(data):
 
 def album_ids(ext):
     return {a[0] for a in at(ext, 0, 19, default=[]) or []}
-
-
-def attrs(row):
-    return next((value for value in reversed(row) if isinstance(value, dict)), {})
-
-
-def is_video(row):
-    return "76647426" in attrs(row) and "146008172" not in attrs(row)
 
 
 class Migration:

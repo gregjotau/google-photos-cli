@@ -40,7 +40,7 @@ def frame_rate(stream):
     return None
 
 
-def validate_encoded(source, target, *, before=None, codec="hevc"):
+def validate_encoded(source, target, *, before=None, codec="hevc", compact=False):
     """Validate a new or recovered output against the retained SOURCE."""
     before = before or probe(source)
     after = probe(target)
@@ -59,9 +59,10 @@ def validate_encoded(source, target, *, before=None, codec="hevc"):
         raise RuntimeError("Encoded audio presence mismatch against original source")
     width, height = video["width"], video["height"]
     rate = frame_rate(video)
+    short_edge, long_edge = (540, 960) if compact else (1080, 1920)
     if (
-        min(width, height) > 1080
-        or max(width, height) > 1920
+        min(width, height) > short_edge
+        or max(width, height) > long_edge
         or rate is None
         or rate > 30.01
     ):
@@ -167,14 +168,21 @@ def remux_original_quality(source, target):
         pending.replace(target)
 
 
-def encode(source, target, timestamp, crf=35, preset=8, threads=4, codec="hevc"):
+def encode(source, target, timestamp, crf=35, preset=8, threads=4, codec="hevc", *, compact=False):
     source, target = Path(source), Path(target)
     if target.exists():
         raise RuntimeError("Video output already exists")
     before = probe(source)
     v = next(s for s in before["streams"] if s["codec_type"] == "video")
     fps = frame_rate(v)
-    scale = "scale=w='min(iw,if(gte(iw,ih),1920,1080))':h='min(ih,if(gte(iw,ih),1080,1920))':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    short_edge, long_edge = (540, 960) if compact else (1080, 1920)
+    scale = (
+        f"scale=w='min(iw,if(gte(iw,ih),{long_edge},{short_edge}))'"
+        f":h='min(ih,if(gte(iw,ih),{short_edge},{long_edge}))'"
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+    )
+    if compact:
+        codec, crf = "av1", 42
     if fps is None or fps > 30.01:
         scale += ",fps=30"
     date = (
@@ -224,7 +232,7 @@ def encode(source, target, timestamp, crf=35, preset=8, threads=4, codec="hevc")
             "-c:a",
             "aac",
             "-b:a",
-            "96k",
+            "64k" if compact else "96k",
             "-ac",
             "2",
             "-metadata",
@@ -234,7 +242,7 @@ def encode(source, target, timestamp, crf=35, preset=8, threads=4, codec="hevc")
             pending,
         ]
         run(args)
-        validation = validate_encoded(source, pending, before=before, codec=codec)
+        validation = validate_encoded(source, pending, before=before, codec=codec, compact=compact)
         pending.replace(target)
     return {
         "original_bytes": source.stat().st_size,

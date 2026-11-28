@@ -108,7 +108,13 @@ class ScopedAudit(unittest.TestCase):
             "account": "example",
             "items": {"outside": outside_ext, "replacement": replacement_ext},
         }
-        cli = SimpleNamespace(scan=lambda *a: fresh, catalog=lambda *a: after)
+        catalog_requests = []
+
+        def fresh_catalog(root, api, inventory, destination):
+            catalog_requests.append([row[0] for row in inventory["items"]])
+            return after
+
+        cli = SimpleNamespace(scan=lambda *a: fresh, catalog=fresh_catalog)
         fake_spec = SimpleNamespace(
             loader=SimpleNamespace(exec_module=lambda module: None)
         )
@@ -158,6 +164,10 @@ class ScopedAudit(unittest.TestCase):
             self.assertTrue(scoped["complete"], scoped)
             self.assertEqual(scoped["scope"], "filtered_selection")
             self.assertEqual(scoped["avif_images"], 1)
+            self.assertEqual(
+                catalog_requests,
+                [["replacement"], ["outside", "replacement"], ["replacement"]],
+            )
             self.assertFalse(full["complete"])
             self.assertFalse(deep["complete"])
             self.assertIn(
