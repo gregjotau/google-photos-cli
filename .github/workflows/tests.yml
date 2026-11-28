@@ -1,5 +1,21 @@
 name: Offline and codec tests
-on: [push, pull_request]
+on:
+  pull_request:
+    paths:
+      - '**.py'
+      - '*.py.lock'
+      - 'api-bridge.js'
+      - '.github/workflows/tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - '*.py.lock'
+      - 'api-bridge.js'
+      - '.github/workflows/tests.yml'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
